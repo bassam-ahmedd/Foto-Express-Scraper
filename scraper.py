@@ -158,6 +158,8 @@ def collect_data():
 # ---------------------------------------------------------------------------
 
 def write_to_sheets(tabs):
+    """Write every tab using batched API calls (~6 total) to stay well under
+    Google's 60 write-requests-per-minute quota."""
     import gspread
     from google.oauth2.service_account import Credentials
 
@@ -169,40 +171,72 @@ def write_to_sheets(tabs):
     gc = gspread.authorize(creds)
     sh = gc.open_by_key(os.environ["SPREADSHEET_ID"])
 
-    existing = {ws.title: ws for ws in sh.worksheets()}
     stamp = datetime.datetime.now(datetime.timezone.utc).astimezone(
         datetime.timezone(datetime.timedelta(hours=4))  # UAE / GST
     ).strftime("%Y-%m-%d %H:%M UAE")
 
     ordered_tabs = [name for name, _ in CATEGORIES] + [OTHERS_TAB]
 
-    for tab_name in ordered_tabs:
-        rows = tabs[tab_name]
-        n_rows = len(rows) + 5
-        if tab_name in existing:
-            ws = existing[tab_name]
-            ws.clear()
-        else:
-            ws = sh.add_worksheet(title=tab_name, rows=max(n_rows, 100), cols=6)
+    # 1) Which tabs already exist?
+    existing = {ws.title for ws in sh.worksheets()}
 
-        values = [HEADERS] + rows
-        ws.update(range_name="A1", values=values, value_input_option="USER_ENTERED")
+    # 2) Create any missing tabs in a single batch call
+    add_requests = [
+        {"addSheet": {"properties": {"title": name}}}
+        for name in ordered_tabs if name not in existing
+    ]
+    if add_requests:
+        sh.batch_update({"requests": add_requests})
 
-        # last-updated note + light formatting (kept to a few API calls per tab)
-        ws.update(range_name="F1", values=[[f"Last updated: {stamp}"]])
-        ws.format("A1:D1", {"textFormat": {"bold": True}})
-        ws.freeze(rows=1)
-        if rows:
-            ws.format(f"C2:C{len(rows) + 1}",
-                      {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
-        print(f"  wrote {tab_name} ({len(rows)} rows)")
-        time.sleep(1)  # stay clear of write quota
+    # Map tab title -> sheetId (needed for formatting)
+    meta = sh.fetch_sheet_metadata()
+    sheet_id = {s["properties"]["title"]: s["properties"]["sheetId"]
+                for s in meta["sheets"]}
 
-    # Tidy up: remove the default empty starter sheet if present and untouched
+    # 3) Clear all target tabs in one call
+    sh.values_batch_clear({"ranges": [f"'{name}'" for name in ordered_tabs]})
+
+    # 4) Write all values (data + timestamp) in one call
+    data = []
+    for name in ordered_tabs:
+        rows = tabs[name]
+        data.append({"range": f"'{name}'!A1", "values": [HEADERS] + rows})
+        data.append({"range": f"'{name}'!F1",
+                     "values": [[f"Last updated: {stamp}"]]})
+    sh.values_batch_update({"valueInputOption": "USER_ENTERED", "data": data})
+
+    # 5) All formatting (bold header, freeze row, price number format) in one call
+    fmt = []
+    for name in ordered_tabs:
+        sid = sheet_id[name]
+        n = len(tabs[name])
+        fmt.append({"repeatCell": {
+            "range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1,
+                      "startColumnIndex": 0, "endColumnIndex": 4},
+            "cell": {"userEnteredFormat": {"textFormat": {"bold": True}}},
+            "fields": "userEnteredFormat.textFormat.bold"}})
+        fmt.append({"updateSheetProperties": {
+            "properties": {"sheetId": sid,
+                           "gridProperties": {"frozenRowCount": 1}},
+            "fields": "gridProperties.frozenRowCount"}})
+        if n > 0:
+            fmt.append({"repeatCell": {
+                "range": {"sheetId": sid, "startRowIndex": 1, "endRowIndex": n + 1,
+                          "startColumnIndex": 2, "endColumnIndex": 3},
+                "cell": {"userEnteredFormat": {
+                    "numberFormat": {"type": "NUMBER", "pattern": "#,##0"}}},
+                "fields": "userEnteredFormat.numberFormat"}})
+    if fmt:
+        sh.batch_update({"requests": fmt})
+
+    for name in ordered_tabs:
+        print(f"  wrote {name} ({len(tabs[name])} rows)")
+
+    # 6) Remove the default empty starter sheet if it's still there and unused
     for default in ("Sheet1", "Sheet"):
-        ws = existing.get(default)
-        if ws and default not in ordered_tabs and len(sh.worksheets()) > 1:
+        if default in sheet_id and default not in ordered_tabs:
             try:
+                ws = sh.worksheet(default)
                 if not any(any(c.strip() for c in row) for row in ws.get_all_values()):
                     sh.del_worksheet(ws)
                     print(f"  removed empty default tab '{default}'")
