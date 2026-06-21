@@ -1,4 +1,4 @@
-name: Daily Fotoexpress Scrape
+name: Daily Foto Express Scraper
 
 on:
   schedule:
