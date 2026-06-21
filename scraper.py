@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""
+Fotoexpress Egypt -> Google Sheets scraper.
+
+Pulls the full Shopify catalogue, splits products into category tabs plus an
+"Others" tab (everything not in one of the main categories), and writes
+name / link / price / availability into a Google Sheet.
+
+Runs daily at 10:00 AM UAE time via GitHub Actions (06:00 UTC).
+"""
+
+import os
+import sys
+import json
+import time
+import datetime
+import requests
+
+BASE = "https://fotoexpresseg.com"
+
+# Tab name  ->  Shopify collection handle.
+# Order here is the order the tabs are created in the sheet.
+CATEGORIES = [
+    ("Cameras",                    "cameras"),
+    ("Lenses",                     "all-lenses"),
+    ("Lighting",                   "all-light"),
+    ("Audio & Microphones",        "all-microphones"),
+    ("Stands",                     "all-stands"),
+    ("Light Modifiers",            "light-modifiers-1"),
+    ("Instax",                     "instax"),
+    ("Memory Cards & Accessories", "memory-cards-accessories"),
+    ("Tripods",                    "tripods-1"),
+    ("Bags & Cases",               "photography-bags-cases"),
+    ("Gimbals",                    "all-gimbals"),
+    ("Monitors",                   "monitors-1"),
+]
+OTHERS_TAB = "Others"
+
+HEADERS = ["Product Name", "Product Link", "Price (EGP)", "Availability"]
+
+session = requests.Session()
+session.headers.update({
+    "User-Agent": "Mozilla/5.0 (compatible; FotoexpressScraper/1.0)"
+})
+
+
+def _get_json(url, retries=3):
+    """GET with small retry/backoff. Returns parsed JSON or None on 404."""
+    for attempt in range(retries):
+        try:
+            r = session.get(url, timeout=30)
+            if r.status_code == 404:
+                return None
+            r.raise_for_status()
+            return r.json()
+        except Exception as e:
+            if attempt == retries - 1:
+                raise
+            time.sleep(2 * (attempt + 1))
+    return None
+
+
+def fetch_all_products():
+    """Return {product_id: product_dict} for the whole store."""
+    products = {}
+    page = 1
+    while True:
+        data = _get_json(f"{BASE}/products.json?limit=250&page={page}")
+        batch = (data or {}).get("products", [])
+        if not batch:
+            break
+        for p in batch:
+            products[p["id"]] = p
+        page += 1
+        if page > 50:  # safety stop
+            break
+    return products
+
+
+def fetch_collection_ids(handle):
+    """Return the set of product IDs in a collection (paginated)."""
+    ids = set()
+    page = 1
+    while True:
+        data = _get_json(f"{BASE}/collections/{handle}/products.json?limit=250&page={page}")
+        if data is None:  # 404 -> handle doesn't exist
+            print(f"  WARNING: collection '{handle}' not found (404)")
+            break
+        batch = data.get("products", [])
+        if not batch:
+            break
+        for p in batch:
+            ids.add(p["id"])
+        page += 1
+        if page > 50:
+            break
+    return ids
+
+
+def build_row(p):
+    """Turn a product dict into [name, link, price, availability]."""
+    name = (p.get("title") or "").strip()
+    link = f"{BASE}/products/{p.get('handle', '')}"
+
+    variants = p.get("variants", []) or []
+    prices = []
+    for v in variants:
+        raw = v.get("price")
+        if raw not in (None, "", "0.00", "0"):
+            try:
+                prices.append(float(raw))
+            except (TypeError, ValueError):
+                pass
+
+    if prices:
+        lo, hi = min(prices), max(prices)
+        price = lo  # lowest variant price (matches the site's "From LE x")
+    else:
+        price = ""  # e.g. "Coming Soon" items priced at 0
+
+    available = any(v.get("available") for v in variants)
+    availability = "In Stock" if available else "Out of Stock"
+
+    return [name, link, price, availability]
+
+
+def collect_data():
+    """Fetch everything and return ordered dict {tab_name: [rows]}."""
+    print("Fetching full catalogue...")
+    products = fetch_all_products()
+    print(f"  {len(products)} products total")
+
+    categorized_ids = set()
+    tabs = {}
+
+    for tab_name, handle in CATEGORIES:
+        ids = fetch_collection_ids(handle)
+        categorized_ids |= ids
+        rows = [build_row(products[i]) for i in ids if i in products]
+        rows.sort(key=lambda r: r[0].lower())  # stable A-Z order for clean daily diffs
+        tabs[tab_name] = rows
+        print(f"  {tab_name:<28} {len(rows)} products")
+
+    # Others = everything not in any of the category collections
+    others = [build_row(p) for pid, p in products.items() if pid not in categorized_ids]
+    others.sort(key=lambda r: r[0].lower())
+    tabs[OTHERS_TAB] = others
+    print(f"  {OTHERS_TAB:<28} {len(others)} products")
+
+    covered = len(categorized_ids)
+    print(f"\n  In a category: {covered} | Others: {len(others)} | "
+          f"Union check: {covered + len(others)} == {len(products)} total")
+    return tabs
+
+
+# ---------------------------------------------------------------------------
+# Google Sheets writing
+# ---------------------------------------------------------------------------
+
+def write_to_sheets(tabs):
+    import gspread
+    from google.oauth2.service_account import Credentials
+
+    creds_info = json.loads(os.environ["GOOGLE_CREDENTIALS"])
+    creds = Credentials.from_service_account_info(
+        creds_info,
+        scopes=["https://www.googleapis.com/auth/spreadsheets"],
+    )
+    gc = gspread.authorize(creds)
+    sh = gc.open_by_key(os.environ["SPREADSHEET_ID"])
+
+    existing = {ws.title: ws for ws in sh.worksheets()}
+    stamp = datetime.datetime.now(datetime.timezone.utc).astimezone(
+        datetime.timezone(datetime.timedelta(hours=4))  # UAE / GST
+    ).strftime("%Y-%m-%d %H:%M UAE")
+
+    ordered_tabs = [name for name, _ in CATEGORIES] + [OTHERS_TAB]
+
+    for tab_name in ordered_tabs:
+        rows = tabs[tab_name]
+        n_rows = len(rows) + 5
+        if tab_name in existing:
+            ws = existing[tab_name]
+            ws.clear()
+        else:
+            ws = sh.add_worksheet(title=tab_name, rows=max(n_rows, 100), cols=6)
+
+        values = [HEADERS] + rows
+        ws.update(range_name="A1", values=values, value_input_option="USER_ENTERED")
+
+        # last-updated note + light formatting (kept to a few API calls per tab)
+        ws.update(range_name="F1", values=[[f"Last updated: {stamp}"]])
+        ws.format("A1:D1", {"textFormat": {"bold": True}})
+        ws.freeze(rows=1)
+        if rows:
+            ws.format(f"C2:C{len(rows) + 1}",
+                      {"numberFormat": {"type": "NUMBER", "pattern": "#,##0"}})
+        print(f"  wrote {tab_name} ({len(rows)} rows)")
+        time.sleep(1)  # stay clear of write quota
+
+    # Tidy up: remove the default empty starter sheet if present and untouched
+    for default in ("Sheet1", "Sheet"):
+        ws = existing.get(default)
+        if ws and default not in ordered_tabs and len(sh.worksheets()) > 1:
+            try:
+                if not any(any(c.strip() for c in row) for row in ws.get_all_values()):
+                    sh.del_worksheet(ws)
+                    print(f"  removed empty default tab '{default}'")
+            except Exception:
+                pass
+
+
+def main():
+    tabs = collect_data()
+
+    if os.environ.get("DRY_RUN") == "1":
+        print("\nDRY_RUN=1 -> skipping Google Sheets write.")
+        # dump a small sample so we can eyeball the output
+        for name in ["Cameras", "Others"]:
+            print(f"\n--- sample: {name} ---")
+            for row in tabs[name][:5]:
+                print(row)
+        return
+
+    print("\nWriting to Google Sheet...")
+    write_to_sheets(tabs)
+    print("Done.")
+
+
+if __name__ == "__main__":
+    main()
