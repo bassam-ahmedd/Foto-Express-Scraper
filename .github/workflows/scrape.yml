@@ -2,16 +2,12 @@ name: Daily Fotoexpress Scrape
 
 on:
   schedule:
-    # Twice a day at 5:30 AM and 5:30 PM Egypt time (Africa/Cairo).
-    # Egypt uses daylight saving (UTC+3 summer, UTC+2 winter) and GitHub cron is
-    # UTC-only, so we list both offsets. The scraper itself checks the real Cairo
-    # time and runs only on the two triggers that land at 05:30 / 17:30 Egypt,
-    # keeping the schedule correct year-round. The other two exit immediately.
-    - cron: "30 2 * * *"    # 05:30 Cairo in summer (UTC+3)
-    - cron: "30 3 * * *"    # 05:30 Cairo in winter (UTC+2)
-    - cron: "30 14 * * *"   # 17:30 Cairo in summer (UTC+3)
-    - cron: "30 15 * * *"   # 17:30 Cairo in winter (UTC+2)
-  workflow_dispatch:        # manual run from the Actions tab (never time-gated)
+    # Twice a day. GitHub often delays scheduled runs by hours, so we no longer
+    # gate on an exact Cairo hour — every scheduled run scrapes. These two UTC
+    # times land around morning/evening Egypt; delays just shift them a bit.
+    - cron: "0 3 * * *"
+    - cron: "0 15 * * *"
+  workflow_dispatch:        # manual run from the Actions tab
 
 jobs:
   scrape:
