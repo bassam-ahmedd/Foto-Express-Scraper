@@ -289,26 +289,7 @@ def write_to_sheets(tabs):
                 pass
 
 
-def scheduled_slot_is_now():
-    """For scheduled runs only: proceed only when it's the 05:xx or 17:xx hour
-    in Cairo. Four UTC cron triggers cover both summer (UTC+3) and winter (UTC+2)
-    offsets; this gate lets through just the two that land on 5:30 AM / 5:30 PM
-    Egypt time, so the schedule stays correct across daylight-saving changes.
-    Manual ('Run workflow') and local runs are never gated."""
-    if os.environ.get("GITHUB_EVENT_NAME", "") != "schedule":
-        return True
-    from zoneinfo import ZoneInfo
-    hour = datetime.datetime.now(ZoneInfo("Africa/Cairo")).hour
-    return hour in (5, 17)
-
-
 def main():
-    if not scheduled_slot_is_now():
-        from zoneinfo import ZoneInfo
-        now = datetime.datetime.now(ZoneInfo("Africa/Cairo")).strftime("%H:%M")
-        print(f"Cairo time is {now} — not a 05:30/17:30 slot. Skipping this trigger.")
-        return
-
     tabs = collect_data()
 
     if os.environ.get("DRY_RUN") == "1":
