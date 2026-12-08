@@ -30,3 +30,15 @@ jobs:
           SPREADSHEET_ID: ${{ secrets.SPREADSHEET_ID }}
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
         run: python scraper.py
+
+      # After the sheet is updated, tell the Adelaar n8n sync to run on the
+      # fresh data. Without this the sync runs on a fixed schedule and can fire
+      # before this scrape lands, leaving sold-out items orderable on the store.
+      - name: Trigger Adelaar stock sync
+        if: success()
+        continue-on-error: true
+        run: |
+          curl -fsS --retry 3 --retry-delay 10 -X POST \
+            -H "Content-Type: application/json" \
+            -d '{"source":"foto-scraper"}' \
+            "https://sherifelshamy123.app.n8n.cloud/webhook/adelaar-sync-6bf5029488549a3bcb8383b9"
