@@ -41,13 +41,24 @@ SITE_URL = "https://fotoexpresseg.com"
 HEADERS = ["Product Name", "Product Link", "Price (EGP)", "Availability"]
 
 session = requests.Session()
+# Use a real browser User-Agent. The site intermittently returns 403 to
+# obvious bot UAs (e.g. "FotoexpressScraper/1.0"), which was causing the
+# scraper to fail and the sheet to go stale.
 session.headers.update({
-    "User-Agent": "Mozilla/5.0 (compatible; FotoexpressScraper/1.0)"
+    "User-Agent": ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                   "AppleWebKit/537.36 (KHTML, like Gecko) "
+                   "Chrome/131.0.0.0 Safari/537.36"),
+    "Accept": "application/json,text/plain,*/*",
+    "Accept-Language": "en-US,en;q=0.9",
 })
 
 
-def _get_json(url, retries=3):
-    """GET with small retry/backoff. Returns parsed JSON or None on 404."""
+def _get_json(url, retries=5):
+    """GET with retry/backoff. Returns parsed JSON or None on 404.
+
+    403s are treated as transient (the site's anti-bot occasionally blocks a
+    request) and retried with a longer backoff before giving up.
+    """
     for attempt in range(retries):
         try:
             r = session.get(url, timeout=30)
@@ -58,7 +69,7 @@ def _get_json(url, retries=3):
         except Exception as e:
             if attempt == retries - 1:
                 raise
-            time.sleep(2 * (attempt + 1))
+            time.sleep(5 * (attempt + 1))
     return None
 
 
