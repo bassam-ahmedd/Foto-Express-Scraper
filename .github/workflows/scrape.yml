@@ -37,8 +37,14 @@ jobs:
       - name: Trigger Adelaar stock sync
         if: success()
         continue-on-error: true
+        env:
+          ADELAAR_SYNC_WEBHOOK_URL: ${{ secrets.ADELAAR_SYNC_WEBHOOK_URL }}
         run: |
+          if [ -z "$ADELAAR_SYNC_WEBHOOK_URL" ]; then
+            echo "ADELAAR_SYNC_WEBHOOK_URL secret not set - skipping sync trigger (n8n still syncs on its own schedule)."
+            exit 0
+          fi
           curl -fsS --retry 3 --retry-delay 10 -X POST \
             -H "Content-Type: application/json" \
             -d '{"source":"foto-scraper"}' \
-            "https://sherifelshamy123.app.n8n.cloud/webhook/adelaar-sync-6bf5029488549a3bcb8383b9"
+            "$ADELAAR_SYNC_WEBHOOK_URL"
